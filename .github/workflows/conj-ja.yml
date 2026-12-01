@@ -1,0 +1,95 @@
+# 日语变形的录音（動詞・形容詞の活用）：VOICEVOX:冥鳴ひまり。清单 scripts/conj-forms.json（主站 tools/conj_forms.js --all 生成）。
+# 分 8 片并行；每片到时间会自己停下并上传已完成的部分，最后合并、提交。没做完就再运行一次，会接着做（已有的文件跳过）。
+# 在 Actions 页面手动运行（limit 填 5 是试跑）。
+name: Conjugation audio - Japanese (VOICEVOX)
+
+# 只生成免费部分（N5、N4 的词）：会员部分（index-conj2.c.json 的 m）在私有存储 member-audio/ja/conj/，脚本会跳过它们。
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 每片最多生成多少个（0 = 全部；试跑时填 5）
+        required: false
+        default: '0'
+      max_minutes:
+        description: 每片最多生成多少分钟
+        required: false
+        default: '300'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: conj-audio-ja
+  cancel-in-progress: false
+
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            /scripts/
+            /index-conj2.c.json
+          sparse-checkout-cone-mode: false
+      - name: Engine and tools
+        run: |
+          docker run -d --name voicevox --log-driver none -p 50021:50021 voicevox/voicevox_engine:cpu-latest > /dev/null
+          which ffmpeg || (sudo apt-get update -q && sudo apt-get install -yq ffmpeg)
+          git ls-tree -r --name-only HEAD -- ja-c > "$RUNNER_TEMP/have.txt" || true
+          wc -l < "$RUNNER_TEMP/have.txt"
+      - name: Generate
+        timeout-minutes: 320
+        run: |
+          for i in $(seq 100); do curl -sf http://127.0.0.1:50021/version >/dev/null && break; sleep 3; done
+          LIMIT="${{ inputs.limit }}"
+          python3 scripts/gen_conj.py --shard ${{ matrix.shard }} --shards 8 --out "$RUNNER_TEMP/out" --have "$RUNNER_TEMP/have.txt" --max-minutes "${{ inputs.max_minutes || '300' }}" --limit "${LIMIT:-0}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conj-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          retention-days: 3
+
+  commit:
+    needs: gen
+    if: always() && needs.gen.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            /scripts/
+            /ja-c/
+            /index-conj2.json
+            /index-conj2.c.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: conj-*
+          path: ${{ runner.temp }}/art
+      - name: Merge and commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/art"
+          python3 scripts/merge_conj.py "$RUNNER_TEMP/art"
+          git config user.name "dict-audio-bot"
+          git config user.email "dict-audio-bot@users.noreply.github.com"
+          git add --sparse -A ja-c index-conj2.json index-conj2.c.json
+          git diff --cached --quiet && exit 0
+          git commit -qm "audio: Japanese conjugated forms (VOICEVOX:冥鳴ひまり)"
+          for i in 1 2 3 4 5; do git pull -q --rebase origin "$BRANCH" && git push -q origin "HEAD:$BRANCH" && exit 0; sleep $((i * 10)); done
+          exit 1
